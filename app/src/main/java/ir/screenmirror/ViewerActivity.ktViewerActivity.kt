@@ -37,8 +37,13 @@ class ViewerActivity:Activity(),SurfaceHolder.Callback {
     private fun fit(){if(vw==0)return;val m=resources.displayMetrics;val scale=minOf(m.widthPixels.toFloat()/vw,m.heightPixels.toFloat()/vh);sv.layoutParams=FrameLayout.LayoutParams((vw*scale).toInt(),(vh*scale).toInt(),Gravity.CENTER)}
     private fun broadcasts():List<InetAddress>{
         val list=mutableListOf(InetAddress.getByName("255.255.255.255"))
-        val en=NetworkInterface.getNetworkInterfaces()?:return list
-        for(ni in Collections.list(en)) if(ni.isUp&&!ni.isLoopback) for(ia in ni.interfaceAddresses) ia.broadcast?.let{list.add(it)}
+        try {
+            val en=NetworkInterface.getNetworkInterfaces()
+            if(en!=null) for(ni in Collections.list(en)) if(ni.isUp&&!ni.isLoopback) for(ia in ni.interfaceAddresses) ia.broadcast?.let{list.add(it)}
+        } catch(_:Exception){}
+        // Wi-Fi Direct: تمام آدرس‌های زیرشبکه گروه را هم امتحان می‌کنیم
+        val base=P2pState.ownerIp?.substringBeforeLast('.') ?: (if(P2pState.connected) "192.168.49" else null)
+        if(base!=null) for(x in 1..255) try{list.add(InetAddress.getByName("$base.$x"))}catch(_:Exception){}
         return list
     }
     private fun find():InetAddress? {
@@ -58,7 +63,7 @@ class ViewerActivity:Activity(),SurfaceHolder.Callback {
         var decoder:MediaCodec?=null
         var track:AudioTrack?=null
         try {
-            val ip=find()?:run{msg("دستگاهی پیدا نشد. هر دو دستگاه را به یک Wi-Fi متصل کنید.");return}
+            val ip=find()?:run{msg("دستگاهی پیدا نشد. دو گوشی را با Wi-Fi Direct (یا یک Wi-Fi مشترک) وصل کنید و در گوشی مقابل «اشتراک‌گذاری صفحه» را بزنید.");return}
             msg("در حال ارسال درخواست اتصال به دستگاه…")
             val s=Socket();sock=s;s.connect(InetSocketAddress(ip,CaptureService.TCP),5000);s.tcpNoDelay=true
             val out=DataOutputStream(s.getOutputStream())
