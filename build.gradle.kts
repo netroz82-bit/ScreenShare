@@ -3,14 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 android {
-    namespace = "ir.screenmirror"
-    compileSdk = 34
-    defaultConfig {
-        applicationId = "ir.screenmirror"
-        minSdk = 26
-        targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+    plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
