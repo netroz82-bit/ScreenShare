@@ -38,6 +38,8 @@ class MainActivity : Activity() {
     private var requestDialog: android.app.AlertDialog? = null
     private var screen = 0 // 0 خانه، 1 اشتراک‌گذاری، 2 Wi-Fi Direct
 
+    private var reqRegistered = false
+    private var p2pRegistered = false
     private var p2p: WifiP2pManager? = null
     private var chan: WifiP2pManager.Channel? = null
     private var p2pOn = true
@@ -61,19 +63,32 @@ class MainActivity : Activity() {
     private val p2pReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, i: Intent?) {
             if (i == null) return
-            when (i.action) {
-                WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
-                    p2pOn = i.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) == WifiP2pManager.WIFI_P2P_STATE_ENABLED
-                    if (screen == 2 && !p2pOn) setStatus("Wi-Fi گوشی خاموش است. آن را روشن کنید.")
+            try {
+                when (i.action) {
+                    WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
+                        p2pOn = i.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) == WifiP2pManager.WIFI_P2P_STATE_ENABLED
+                        if (screen == 2 && !p2pOn) setStatus("Wi-Fi گوشی خاموش است. آن را روشن کنید.")
+                    }
+                    WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> if (screen == 2) loadPeers()
+                    WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> refreshConnection()
                 }
-                WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> if (screen == 2) loadPeers()
-                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> refreshConnection()
-            }
+            } catch (_: Throwable) {}
         }
     }
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+
+        // گزارش خطا: اگر برنامه بسته شود، دفعه بعد متن خطا را نشان می‌دهد
+        val prefs = getSharedPreferences("crash", MODE_PRIVATE)
+        Thread.setDefaultUncaughtExceptionHandler { _, e ->
+            try { prefs.edit().putString("trace", android.util.Log.getStackTraceString(e).take(3500)).commit() } catch (_: Throwable) {}
+            android.os.Process.killProcess(android.os.Process.myPid())
+            System.exit(10)
+        }
+        val last = prefs.getString("trace", null)
+        if (last != null) { showCrash(prefs, last); return }
+
         val needed = mutableListOf("android.permission.RECORD_AUDIO")
         if (Build.VERSION.SDK_INT >= 33) {
             needed.add("android.permission.POST_NOTIFICATIONS")
@@ -106,29 +121,48 @@ class MainActivity : Activity() {
             addView(footer, LinearLayout.LayoutParams(-1, -2))
         }
         setContentView(page)
-        initP2p()
         home()
         if (CaptureService.active) sharingUi()
     }
 
+    private fun showCrash(prefs: SharedPreferences, trace: String) {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(dark)
+            setPadding(dp(12), dp(24), dp(12), dp(12))
+        }
+        col.addView(tv("برنامه دفعه قبل با خطا بسته شد. از همین صفحه عکس بگیر و بفرست.", 15f, Color.parseColor("#FFB74D")))
+        val t = TextView(this).apply {
+            text = trace; textSize = 11f; setTextColor(Color.WHITE)
+            setTextIsSelectable(true); setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        val sv = ScrollView(this).apply { addView(t) }
+        col.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
+        col.addView(btn("ادامه", blue, h = 56, sp = 16f) {
+            prefs.edit().remove("trace").commit()
+            recreate()
+        })
+        setContentView(col)
+    }
+
     override fun onResume() {
         super.onResume()
-        val f = IntentFilter(CaptureService.ACTION_REQUEST)
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(requestReceiver, f, Context.RECEIVER_NOT_EXPORTED)
-        else registerReceiver(requestReceiver, f)
-
-        val pf = IntentFilter()
-        pf.addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
-        pf.addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
-        pf.addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(p2pReceiver, pf, Context.RECEIVER_EXPORTED)
-        else registerReceiver(p2pReceiver, pf)
-        refreshConnection()
+        try {
+            val f = IntentFilter(CaptureService.ACTION_REQUEST)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(requestReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+            else registerReceiver(requestReceiver, f)
+            reqRegistered = true
+        } catch (_: Throwable) {}
+        if (screen == 2) registerP2p()
+        if (p2p != null) refreshConnection()
     }
 
     override fun onPause() {
-        try { unregisterReceiver(requestReceiver) } catch (_: Exception) {}
-        try { unregisterReceiver(p2pReceiver) } catch (_: Exception) {}
+        if (reqRegistered) {
+            try { unregisterReceiver(requestReceiver) } catch (_: Exception) {}
+            reqRegistered = false
+        }
+        unregisterP2p()
         super.onPause()
     }
 
@@ -252,15 +286,41 @@ class MainActivity : Activity() {
             .create().also { it.show() }
     }
 
-    // ---------- Wi-Fi Direct ----------
+    // ---------- Wi-Fi Direct (فقط وقتی صفحه‌اش باز شود فعال می‌شود) ----------
     private fun initP2p() {
         if (p2p != null) return
-        p2p = getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
-        chan = p2p?.initialize(this, mainLooper, null)
+        try {
+            val m = getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+            if (m != null) {
+                chan = m.initialize(this, mainLooper, null)
+                p2p = m
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun registerP2p() {
+        if (p2pRegistered) return
+        try {
+            val pf = IntentFilter()
+            pf.addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+            pf.addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+            pf.addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(p2pReceiver, pf, Context.RECEIVER_EXPORTED)
+            else registerReceiver(p2pReceiver, pf)
+            p2pRegistered = true
+        } catch (_: Throwable) {}
+    }
+
+    private fun unregisterP2p() {
+        if (!p2pRegistered) return
+        try { unregisterReceiver(p2pReceiver) } catch (_: Exception) {}
+        p2pRegistered = false
     }
 
     private fun directScreen() {
         screen = 2
+        initP2p()
+        registerP2p()
         root.removeAllViews()
         root.addView(tv("اتصال مستقیم Wi-Fi Direct", 24f, blue).apply { typeface = Typeface.DEFAULT_BOLD })
         root.addView(tv("این صفحه را روی هر دو گوشی باز کنید. وقتی اسم گوشی دیگر ظاهر شد روی آن بزنید و در گوشی مقابل گزینه «قبول / Accept» را انتخاب کنید.", 14f, Color.LTGRAY))
@@ -283,8 +343,9 @@ class MainActivity : Activity() {
         val m = p2p
         val c = chan
         if (m != null && c != null) {
-            try { m.stopPeerDiscovery(c, noop) } catch (_: Exception) {}
+            try { m.stopPeerDiscovery(c, noop) } catch (_: Throwable) {}
         }
+        unregisterP2p()
         home()
     }
 
@@ -311,6 +372,7 @@ class MainActivity : Activity() {
                 override fun onFailure(reason: Int) { setStatus(failText(reason)) }
             })
         } catch (_: SecurityException) { setStatus(permText) }
+        catch (_: Throwable) { setStatus("جستجو شروع نشد.") }
     }
 
     private fun loadPeers() {
@@ -319,10 +381,13 @@ class MainActivity : Activity() {
         if (m == null || c == null) return
         try {
             m.requestPeers(c) { list ->
-                peers = list.deviceList.toList()
-                if (screen == 2) renderPeers()
+                try {
+                    peers = list?.deviceList?.toList() ?: emptyList()
+                    if (screen == 2) renderPeers()
+                } catch (_: Throwable) {}
             }
         } catch (_: SecurityException) { setStatus(permText) }
+        catch (_: Throwable) {}
     }
 
     private fun renderPeers() {
@@ -349,16 +414,17 @@ class MainActivity : Activity() {
         val m = p2p
         val c = chan
         if (m == null || c == null) return
-        val cfg = WifiP2pConfig()
-        cfg.deviceAddress = d.deviceAddress
-        cfg.wps.setup = WpsInfo.PBC
-        setStatus("درخواست اتصال ارسال شد. در گوشی مقابل «قبول» را بزنید…")
         try {
+            val cfg = WifiP2pConfig()
+            cfg.deviceAddress = d.deviceAddress
+            cfg.wps.setup = WpsInfo.PBC
+            setStatus("درخواست اتصال ارسال شد. در گوشی مقابل «قبول» را بزنید…")
             m.connect(c, cfg, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {}
                 override fun onFailure(reason: Int) { setStatus(failText(reason)) }
             })
         } catch (_: SecurityException) { setStatus(permText) }
+        catch (_: Throwable) { setStatus("اتصال شروع نشد.") }
     }
 
     private fun refreshConnection() {
@@ -367,12 +433,14 @@ class MainActivity : Activity() {
         if (m == null || c == null) return
         try {
             m.requestConnectionInfo(c) { info ->
-                P2pState.connected = info.groupFormed
-                P2pState.isOwner = info.isGroupOwner
-                P2pState.ownerIp = info.groupOwnerAddress?.hostAddress
-                onLinkChanged()
+                try {
+                    P2pState.connected = info?.groupFormed == true
+                    P2pState.isOwner = info?.isGroupOwner == true
+                    P2pState.ownerIp = info?.groupOwnerAddress?.hostAddress
+                    onLinkChanged()
+                } catch (_: Throwable) {}
             }
-        } catch (_: SecurityException) {}
+        } catch (_: Throwable) {}
     }
 
     private fun onLinkChanged() {
@@ -387,8 +455,8 @@ class MainActivity : Activity() {
         val m = p2p
         val c = chan
         if (m != null && c != null) {
-            try { m.cancelConnect(c, noop) } catch (_: Exception) {}
-            try { m.removeGroup(c, noop) } catch (_: Exception) {}
+            try { m.cancelConnect(c, noop) } catch (_: Throwable) {}
+            try { m.removeGroup(c, noop) } catch (_: Throwable) {}
         }
         P2pState.connected = false
         P2pState.isOwner = false
